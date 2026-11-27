@@ -169,6 +169,24 @@ export class CandidatesService {
         },
       });
 
+      if (typeof tx.notification?.create === 'function') {
+        await tx.notification.create({
+          data: {
+            organizationId,
+            userId: actorId,
+            type: 'SYSTEM',
+            title: `New Candidate Added: ${created.fullName}`,
+            message: `${created.fullName} (${created.currentTitle ?? 'Candidate'}) was added to the talent pool via ${created.source}.`,
+            actionUrl: `/candidates`,
+            metadata: {
+              eventType: 'NEW_CANDIDATE',
+              candidateId: created.id,
+              source: created.source,
+            },
+          },
+        });
+      }
+
       return created;
     });
 

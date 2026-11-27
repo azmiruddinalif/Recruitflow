@@ -337,6 +337,32 @@ export class ApplicationsService {
         },
       });
 
+      const notifyUserIds = Array.from(
+        new Set(
+          [actorId, dto.assignedRecruiterId, job.hiringManagerId].filter(
+            (id): id is string => Boolean(id),
+          ),
+        ),
+      );
+      if (notifyUserIds.length > 0 && typeof tx.notification?.createMany === 'function') {
+        await tx.notification.createMany({
+          data: notifyUserIds.map((uid) => ({
+            organizationId,
+            userId: uid,
+            type: 'APPLICATION_CREATED' as const,
+            title: `New Application: ${candidate.fullName}`,
+            message: `${candidate.fullName} applied for "${job.title}" (${job.department}).`,
+            actionUrl: `/applications`,
+            metadata: {
+              eventType: 'NEW_APPLICATION',
+              applicationId: application.id,
+              jobId: job.id,
+              candidateId: candidate.id,
+            },
+          })),
+        });
+      }
+
       return application;
     });
   }
@@ -428,6 +454,32 @@ export class ApplicationsService {
             },
           },
         });
+
+        const stageRecipients = Array.from(
+          new Set(
+            [actorId, existing.assignedRecruiterId, existing.job.hiringManagerId].filter(
+              (id): id is string => Boolean(id),
+            ),
+          ),
+        );
+        if (stageRecipients.length > 0 && typeof tx.notification?.createMany === 'function') {
+          await tx.notification.createMany({
+            data: stageRecipients.map((uid) => ({
+              organizationId,
+              userId: uid,
+              type: 'APPLICATION_STAGE_CHANGED' as const,
+              title: `Stage Updated: ${existing.candidate.fullName} → ${toStatus}`,
+              message: `Application for "${existing.job.title}" moved from ${fromStatus} to ${toStatus}.`,
+              actionUrl: `/applications`,
+              metadata: {
+                eventType: 'APPLICATION_STAGE_CHANGED',
+                applicationId,
+                fromStatus,
+                toStatus,
+              },
+            })),
+          });
+        }
       }
 
       return updated;

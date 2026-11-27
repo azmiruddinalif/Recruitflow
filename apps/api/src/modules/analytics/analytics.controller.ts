@@ -1,4 +1,4 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Header, Query, UseGuards } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthenticatedOrganizationContext } from '@recruitflow/types';
 import { CurrentOrg } from '../../common/decorators/current-org.decorator';
@@ -16,20 +16,70 @@ export class AnalyticsController {
 
   @Get('dashboard')
   @RequirePermissions('analytics.read')
-  @ApiOperation({ summary: 'Get real-time recruitment dashboard metrics with date range filtering' })
+  @ApiOperation({ summary: 'Get real-time recruitment dashboard metrics with date, job, department, and recruiter filters' })
   async getDashboard(
     @CurrentOrg() org: AuthenticatedOrganizationContext,
     @Query('range') range?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('jobId') jobId?: string,
+    @Query('department') department?: string,
+    @Query('recruiterId') recruiterId?: string,
   ) {
-    return this.analyticsService.getDashboardMetrics(org.organizationId, range, from, to);
+    return this.analyticsService.getDashboardMetrics(org.organizationId, range, from, to, {
+      jobId,
+      department,
+      recruiterId,
+    });
   }
 
   @Get('reports')
   @RequirePermissions('analytics.read')
-  @ApiOperation({ summary: 'Get detailed recruitment analytics and conversion reports' })
-  async getReports(@CurrentOrg() org: AuthenticatedOrganizationContext) {
-    return this.analyticsService.getDetailedReports(org.organizationId);
+  @ApiOperation({ summary: 'Get all 9 detailed recruitment analytics and conversion reports' })
+  async getReports(
+    @CurrentOrg() org: AuthenticatedOrganizationContext,
+    @Query('range') range?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('jobId') jobId?: string,
+    @Query('department') department?: string,
+    @Query('recruiterId') recruiterId?: string,
+  ) {
+    return this.analyticsService.getDetailedReports(org.organizationId, {
+      range,
+      from,
+      to,
+      jobId,
+      department,
+      recruiterId,
+    });
+  }
+
+  @Get('export/csv')
+  @RequirePermissions('analytics.read')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @ApiOperation({ summary: 'Export complete recruitment analytics report as CSV' })
+  async exportCsv(
+    @CurrentOrg() org: AuthenticatedOrganizationContext,
+    @Query('range') range?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('jobId') jobId?: string,
+    @Query('department') department?: string,
+    @Query('recruiterId') recruiterId?: string,
+  ) {
+    const csv = await this.analyticsService.exportReportsCsv(org.organizationId, {
+      range,
+      from,
+      to,
+      jobId,
+      department,
+      recruiterId,
+    });
+    return {
+      fileName: `recruitflow-analytics-${org.organizationSlug || org.organizationId}.csv`,
+      contentType: 'text/csv',
+      csv,
+    };
   }
 }

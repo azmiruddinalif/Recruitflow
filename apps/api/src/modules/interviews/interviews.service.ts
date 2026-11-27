@@ -352,6 +352,26 @@ export class InterviewsService {
         },
       });
 
+      const participantIds = updated.participants.map((p) => p.user.id);
+      const notifyIds = Array.from(new Set([actorId, ...participantIds]));
+      if (notifyIds.length > 0 && typeof tx.notification?.createMany === 'function') {
+        await tx.notification.createMany({
+          data: notifyIds.map((uid) => ({
+            organizationId,
+            userId: uid,
+            type: 'INTERVIEW_SCHEDULED' as const,
+            title: `Interview Updated: ${updated.title}`,
+            message: `Interview "${updated.title}" has been rescheduled to ${updated.scheduledAt.toISOString()}.`,
+            actionUrl: `/interviews`,
+            metadata: {
+              eventType: 'INTERVIEW_UPDATED',
+              interviewId,
+              scheduledAt: updated.scheduledAt.toISOString(),
+            },
+          })),
+        });
+      }
+
       return updated;
     });
   }

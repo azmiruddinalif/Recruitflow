@@ -17,6 +17,7 @@ export interface CurrentOrganization {
     defaultTimezone: string;
     defaultCurrency: string;
     brandPrimaryColor: string;
+    careerPageEnabled?: boolean;
     allowAIResumeParsing: boolean;
     allowAICandidateMatching: boolean;
     emailNotificationsEnabled: boolean;

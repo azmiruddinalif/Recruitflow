@@ -41,3 +41,49 @@ export function decryptProviderSecret(storedValue: string): string {
   ]);
   return decrypted.toString('utf8');
 }
+
+/**
+ * Masks an encrypted or plaintext secret for safe display in API responses and UI forms.
+ * Never returns the raw secret value.
+ */
+export function maskSecretValue(storedValue: string | null | undefined): string | null {
+  if (!storedValue) {
+    return null;
+  }
+  try {
+    const plain = decryptProviderSecret(storedValue);
+    if (plain.length > 8) {
+      return `••••••••••••${plain.slice(-4)}`;
+    }
+  } catch {
+    // Ignore decryption error when masking
+  }
+  return '••••••••••••';
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /password|secret|token|apikey|api_key|privatekey|accesskey|webhook|credential|auth_tag/i;
+
+/**
+ * Recursively strips or redacts sensitive keys from notification and audit log metadata
+ * so internal secrets are never exposed through notifications or activity feeds.
+ */
+export function sanitizeSensitiveMetadata<T>(input: T): T {
+  if (input === null || input === undefined || typeof input !== 'object') {
+    return input;
+  }
+  if (Array.isArray(input)) {
+    return input.map((item) => sanitizeSensitiveMetadata(item)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      clean[key] = '[REDACTED]';
+    } else if (typeof value === 'object' && value !== null) {
+      clean[key] = sanitizeSensitiveMetadata(value);
+    } else {
+      clean[key] = value;
+    }
+  }
+  return clean as T;
+}
