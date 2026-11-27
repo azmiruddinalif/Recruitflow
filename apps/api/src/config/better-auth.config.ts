@@ -1,6 +1,3 @@
-import { betterAuth } from 'better-auth';
-import { prismaAdapter } from 'better-auth/adapters/prisma';
-import { organization, twoFactor } from 'better-auth/plugins';
 import type { PrismaClient } from '@prisma/client';
 import type { AuthenticatedUser } from '@recruitflow/types';
 
@@ -17,7 +14,17 @@ export interface VerifiedSessionResult {
   user: AuthenticatedUser;
 }
 
-export function createBetterAuthInstance(prisma: PrismaClient) {
+// better-auth is ESM-only. This API compiles to CommonJS, and a top-level
+// import becomes require(), which some runtimes (e.g. Vercel Functions)
+// reject with ERR_REQUIRE_ESM at startup. Loading it with import() on demand
+// works in every runtime.
+export async function createBetterAuthInstance(prisma: PrismaClient) {
+  const [{ betterAuth }, { prismaAdapter }, { organization, twoFactor }] = await Promise.all([
+    import('better-auth'),
+    import('better-auth/adapters/prisma'),
+    import('better-auth/plugins'),
+  ]);
+
   return betterAuth({
     database: prismaAdapter(prisma, {
       provider: 'postgresql',
