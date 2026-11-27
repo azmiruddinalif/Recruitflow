@@ -4,7 +4,7 @@
   "private": true,
   "description": "RecruitFlow NestJS Modular Monolith API Server",
   "scripts": {
-    "dev": "tsx watch src/main.ts",
+    "dev": "tsc -p tsconfig.json && concurrently -k -n tsc,api -c gray,blue \"tsc -p tsconfig.json --watch --preserveWatchOutput\" \"node --watch-path=dist --env-file-if-exists=../../.env dist/src/main.js\"",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/main.js",
     "start:prod": "node dist/src/main.js",

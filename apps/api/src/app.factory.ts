@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication, Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
@@ -67,12 +67,23 @@ export async function createApp(): Promise<INestApplication> {
     )
     .build();
 
-  const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, swaggerDocument, {
-    swaggerOptions: {
-      persistAuthorization: true,
-    },
-  });
+  // API docs are a convenience. If generating them fails (e.g. when decorator
+  // metadata is missing because the code was run through a transpiler that
+  // does not emit it), log it and keep serving the API instead of crashing.
+  try {
+    const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, swaggerDocument, {
+      swaggerOptions: {
+        persistAuthorization: true,
+      },
+    });
+  } catch (error) {
+    new Logger('Swagger').warn(
+      `API docs disabled, document generation failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
 
   return app;
 }
