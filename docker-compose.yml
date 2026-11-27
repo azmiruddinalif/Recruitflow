@@ -84,6 +84,10 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.web
+      args:
+        # Baked into the Next.js rewrite at build time. The browser calls
+        # same-origin /api/v1; the web container forwards to the api service.
+        NEXT_PUBLIC_API_URL: http://api:4000/api/v1
     container_name: recruitflow-web
     restart: unless-stopped
     env_file:
@@ -91,7 +95,7 @@ services:
     environment:
       NODE_ENV: production
       NEXT_PUBLIC_APP_URL: http://localhost:3000
-      NEXT_PUBLIC_API_URL: http://localhost:4000/api/v1
+      NEXT_PUBLIC_API_URL: http://api:4000/api/v1
     ports:
       - "3000:3000"
     depends_on:

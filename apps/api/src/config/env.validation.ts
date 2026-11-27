@@ -67,6 +67,15 @@ export const envSchema = z.object({
 export type EnvConfig = z.infer<typeof envSchema>;
 
 export function validateEnv(config: Record<string, unknown>): EnvConfig {
+  // The localhost defaults above exist for local dev only. In production a
+  // missing DATABASE_URL would otherwise boot the API against localhost and
+  // surface later as a confusing "Can't reach database server" error.
+  if (config.NODE_ENV === 'production' && !config.DATABASE_URL) {
+    throw new Error(
+      'Environment validation failed: DATABASE_URL must be set in production (configure it in your hosting provider, e.g. Render > Environment).',
+    );
+  }
+
   const parsed = envSchema.safeParse(config);
   if (!parsed.success) {
     const formatted = parsed.error.issues

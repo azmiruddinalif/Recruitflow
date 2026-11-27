@@ -18,12 +18,18 @@ interface RequestOptions extends Omit<RequestInit, 'body'> {
   params?: Record<string, string | number | boolean | undefined>;
 }
 
-// In production this points straight at the deployed API host so requests
-// go browser -> API directly. Vercel's edge rewrite proxy (used for local
-// dev against `next.config.mjs`'s rewrites) refuses to forward to some
-// external hosts as an SSRF precaution (DNS_HOSTNAME_RESOLVED_PRIVATE), so
-// relying on it in production is not an option once the API lives elsewhere.
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || '/api/v1';
+// The browser always talks to its own origin (`/api/v1`), in dev and in
+// production alike. `next.config.mjs` rewrites that path to the real API
+// (NEXT_PUBLIC_API_URL, e.g. the Render service). Keeping requests
+// same-origin makes the session cookie first-party, so login keeps working
+// in browsers that block third-party cookies (Safari, Brave, Chrome
+// incognito). Server-side code has no origin to resolve a relative URL
+// against, so it calls the API directly.
+const BACKEND_API_URL = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1').replace(
+  /\/$/,
+  '',
+);
+const API_BASE = typeof window === 'undefined' ? BACKEND_API_URL : '/api/v1';
 
 export async function apiRequest<T>(
   endpoint: string,
@@ -73,9 +79,14 @@ export async function apiRequest<T>(
   const payload = (await response.json().catch(() => null)) as ApiResponse<T> | null;
 
   if (!response.ok || (payload && payload.success === false)) {
+    // The API always answers with a JSON envelope, even for its own 500s. A
+    // non-JSON 5xx therefore came from the hosting layer instead (e.g. Render
+    // waking the service from sleep), so tell the user to retry shortly.
     const errMsg =
       (payload && 'message' in payload && payload.message) ||
-      `Request failed with status ${response.status}`;
+      (response.status >= 500
+        ? 'The server is starting up. This can take up to a minute after a period of inactivity. Please try again shortly.'
+        : `Request failed with status ${response.status}`);
     const errList = payload && 'errors' in payload && Array.isArray(payload.errors) ? payload.errors : [];
     throw new ApiClientError(errMsg, response.status, errList);
   }

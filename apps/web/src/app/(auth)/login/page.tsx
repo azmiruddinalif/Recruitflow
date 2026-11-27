@@ -19,6 +19,13 @@ export default function LoginPage() {
   const [password, setPassword] = React.useState('');
   const [error, setError] = React.useState<string | null>(null);
 
+  // Wake the API as soon as the login page opens. On hosts that sleep idle
+  // services (Render free tier), this lets the cold start happen while the
+  // user is still typing instead of failing the sign-in request.
+  React.useEffect(() => {
+    void fetch('/api/v1/health', { cache: 'no-store' }).catch(() => undefined);
+  }, []);
+
   const performSignIn = async (signInEmail: string, signInPassword: string) => {
     setError(null);
     try {
