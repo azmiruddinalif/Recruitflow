@@ -2,15 +2,16 @@
 
 import * as React from 'react';
 import {
-  closestCenter,
   DndContext,
   DragOverlay,
   getFirstCollision,
   KeyboardSensor,
+  MeasuringStrategy,
   MouseSensor,
   pointerWithin,
   rectIntersection,
   TouchSensor,
+  useDraggable,
   useDroppable,
   useSensor,
   useSensors,
@@ -18,14 +19,10 @@ import {
   type DraggableAttributes,
   type DraggableSyntheticListeners,
   type DragEndEvent,
+  type DragMoveEvent,
   type DragStartEvent,
+  type DropAnimation,
 } from '@dnd-kit/core';
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  useSortable,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { ChevronRight, GripVertical } from 'lucide-react';
 import type { ApplicationStatus } from '@recruitflow/types';
@@ -47,6 +44,16 @@ export interface JobLite {
 
 type ReorderUpdate = { applicationId: string; status: ApplicationStatus; stageOrder: number };
 
+/** Where the dragged card would land: a column, and an index among that column's other cards. */
+type DropTarget = { status: ApplicationStatus; index: number };
+
+interface ActiveDrag {
+  id: string;
+  sourceStatus: ApplicationStatus;
+  originIndex: number;
+  height: number;
+}
+
 interface KanbanBoardProps {
   applications: KanbanApplication[];
   candidates: CandidateLite[];
@@ -56,6 +63,10 @@ interface KanbanBoardProps {
   onReorder: (updates: ReorderUpdate[]) => Promise<void>;
   onMoveStage: (applicationId: string, nextStatus: ApplicationStatus) => Promise<void>;
 }
+
+const MOTION_MS = 200;
+const MOTION_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
+const CARD_GAP_PX = 10;
 
 function sortByStage(apps: KanbanApplication[], status: ApplicationStatus) {
   return apps
@@ -80,6 +91,42 @@ function getNextStage(current: ApplicationStatus): ApplicationStatus | null {
   return FORWARD_STAGE_ORDER[idx + 1] ?? null;
 }
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * FLIP animation for a list: after every render, any child marked with
+ * `data-flip-id` whose layout position changed slides from its old position
+ * to the new one, so cards glide out of the way instead of jumping.
+ * Positions use offsetTop, which ignores transforms and scroll.
+ */
+function useFlipList(listRef: React.RefObject<HTMLDivElement | null>) {
+  const previousTops = React.useRef(new Map<string, number>());
+
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const reduceMotion = prefersReducedMotion();
+    const nextTops = new Map<string, number>();
+
+    list.querySelectorAll<HTMLElement>('[data-flip-id]').forEach((el) => {
+      const id = el.dataset.flipId!;
+      const top = el.offsetTop;
+      nextTops.set(id, top);
+      const before = previousTops.current.get(id);
+      if (!reduceMotion && before !== undefined && before !== top) {
+        el.animate(
+          [{ transform: `translateY(${before - top}px)` }, { transform: 'translateY(0)' }],
+          { duration: MOTION_MS, easing: MOTION_EASING },
+        );
+      }
+    });
+
+    previousTops.current = nextTops;
+  });
+}
+
 function KanbanCard({
   app,
   candidateName,
@@ -89,10 +136,10 @@ function KanbanCard({
   onChangeStatus,
   onAdvance,
   rootRef,
-  rootStyle,
   dragAttributes,
   dragListeners,
-  isDragging,
+  interactive,
+  landed,
 }: {
   app: KanbanApplication;
   candidateName: string;
@@ -102,10 +149,11 @@ function KanbanCard({
   onChangeStatus?: (status: ApplicationStatus) => void;
   onAdvance?: () => void;
   rootRef?: (node: HTMLElement | null) => void;
-  rootStyle?: React.CSSProperties;
   dragAttributes?: DraggableAttributes;
   dragListeners?: DraggableSyntheticListeners;
-  isDragging?: boolean;
+  /** Hover lift is disabled while any card is being dragged, so cards don't jitter under the pointer. */
+  interactive?: boolean;
+  landed?: boolean;
 }) {
   const nextStage = getNextStage(app.status);
   const isDraggable = Boolean(dragListeners);
@@ -113,15 +161,14 @@ function KanbanCard({
   return (
     <div
       ref={rootRef}
-      style={rootStyle}
       aria-label={isDraggable ? `${candidateName}'s application, currently in ${app.status} stage` : undefined}
       {...dragAttributes}
       {...dragListeners}
-      className={`rounded-xl border bg-white p-3.5 shadow-sm transition-all duration-150 ${
-        isDraggable
-          ? 'cursor-grab touch-none select-none active:cursor-grabbing kanban-card-enter hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md'
-          : ''
-      } border-[#E2E8F0] ${isDragging ? 'opacity-40' : ''}`}
+      className={`rounded-xl border border-[#E2E8F0] bg-white p-3.5 shadow-sm transition-[box-shadow,border-color,transform] duration-150 ${
+        isDraggable ? 'cursor-grab touch-none select-none active:cursor-grabbing' : ''
+      } ${
+        isDraggable && interactive ? 'hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md' : ''
+      } ${landed ? 'kanban-card-landed' : ''}`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -196,27 +243,49 @@ function KanbanCard({
   );
 }
 
-function SortableKanbanCard(props: {
-  app: KanbanApplication;
-  candidateName: string;
-  candidateTitle?: string;
-  jobTitle?: string;
-  onInspectMatch: () => void;
-  onChangeStatus?: (status: ApplicationStatus) => void;
-  onAdvance?: () => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: props.app.id,
-  });
+function DraggableKanbanCard(
+  props: React.ComponentProps<typeof KanbanCard> & { collapsed: boolean },
+) {
+  const { collapsed, ...cardProps } = props;
+  const { attributes, listeners, setNodeRef } = useDraggable({ id: props.app.id });
 
+  // While this card is being dragged it stays mounted (dnd-kit's sensors
+  // listen on it for the rest of the gesture) but collapses to zero height:
+  // the drop placeholder shows where it will land instead.
   return (
-    <KanbanCard
-      {...props}
-      rootRef={setNodeRef}
-      rootStyle={{ transform: CSS.Transform.toString(transform), transition }}
-      dragAttributes={attributes}
-      dragListeners={listeners}
-      isDragging={isDragging}
+    <div
+      data-card-id={props.app.id}
+      data-flip-id={collapsed ? undefined : props.app.id}
+      style={
+        collapsed
+          ? { height: 0, marginBottom: 0, overflow: 'hidden', opacity: 0, pointerEvents: 'none' }
+          : { marginBottom: CARD_GAP_PX }
+      }
+    >
+      <KanbanCard
+        {...cardProps}
+        rootRef={setNodeRef}
+        dragAttributes={attributes}
+        dragListeners={listeners}
+      />
+    </div>
+  );
+}
+
+function DropPlaceholder({
+  height,
+  placeholderRef,
+}: {
+  height: number;
+  placeholderRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  return (
+    <div
+      ref={placeholderRef}
+      data-flip-id="__drop-placeholder__"
+      aria-hidden
+      className="kanban-drop-placeholder rounded-xl border-2 border-dashed border-[#A5B4FC] bg-[#EEF2FF]/70"
+      style={{ height, marginBottom: CARD_GAP_PX }}
     />
   );
 }
@@ -228,6 +297,11 @@ function KanbanColumn({
   candidates,
   jobs,
   canEdit,
+  activeDrag,
+  dropTarget,
+  landedId,
+  registerList,
+  placeholderRef,
   onInspectMatch,
   onMoveStage,
 }: {
@@ -237,19 +311,87 @@ function KanbanColumn({
   candidates: CandidateLite[];
   jobs: JobLite[];
   canEdit: boolean;
+  activeDrag: ActiveDrag | null;
+  dropTarget: DropTarget | null;
+  landedId: string | null;
+  registerList: (status: ApplicationStatus, node: HTMLDivElement | null) => void;
+  placeholderRef: React.RefObject<HTMLDivElement | null>;
   onInspectMatch: (app: KanbanApplication) => void;
   onMoveStage: (applicationId: string, nextStatus: ApplicationStatus) => Promise<void>;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: status });
+  const { setNodeRef } = useDroppable({ id: status });
   const stageStyle = getApplicationStageStyle(status);
+  const listRef = React.useRef<HTMLDivElement | null>(null);
+  useFlipList(listRef);
+
+  const isTarget = Boolean(activeDrag && dropTarget?.status === status);
+  const placeholderIndex = isTarget ? dropTarget!.index : -1;
+
+  // Build the rendered sequence: every card (the dragged one collapsed in
+  // place), plus the placeholder inserted at the target index counted among
+  // the *other* cards.
+  const items: React.ReactNode[] = [];
+  let visibleIndex = 0;
+  for (const app of apps) {
+    const isActive = activeDrag?.id === app.id;
+    if (!isActive && visibleIndex === placeholderIndex) {
+      items.push(
+        <DropPlaceholder
+          key="__drop-placeholder__"
+          height={activeDrag!.height}
+          placeholderRef={placeholderRef}
+        />,
+      );
+    }
+    const candidate = candidates.find((c) => c.id === app.candidateId);
+    const job = jobs.find((j) => j.id === app.jobId);
+    const nextStage = getNextStage(app.status);
+    items.push(
+      <DraggableKanbanCard
+        key={app.id}
+        app={app}
+        collapsed={isActive}
+        interactive={!activeDrag}
+        landed={landedId === app.id}
+        candidateName={candidate?.fullName ?? 'Candidate'}
+        candidateTitle={candidate?.currentTitle ?? undefined}
+        jobTitle={job?.title}
+        onInspectMatch={() => onInspectMatch(app)}
+        onChangeStatus={
+          canEdit
+            ? (nextStatus) => {
+                void onMoveStage(app.id, nextStatus);
+              }
+            : undefined
+        }
+        onAdvance={
+          canEdit
+            ? () => {
+                if (nextStage) void onMoveStage(app.id, nextStage);
+              }
+            : undefined
+        }
+      />,
+    );
+    if (!isActive) visibleIndex += 1;
+  }
+  if (placeholderIndex !== -1 && placeholderIndex >= visibleIndex) {
+    items.push(
+      <DropPlaceholder
+        key="__drop-placeholder__"
+        height={activeDrag!.height}
+        placeholderRef={placeholderRef}
+      />,
+    );
+  }
+
+  const visibleCount = apps.filter((a) => a.id !== activeDrag?.id).length;
 
   return (
     <div
       ref={setNodeRef}
-      className={`flex h-full w-[86vw] max-w-[320px] min-h-0 shrink-0 snap-center flex-col rounded-xl border p-3 transition-colors duration-150 sm:w-[295px] ${
-        isOver
-          ? 'border-[#4F46E5] bg-[#EEF2FF]/50 ring-2 ring-[#4F46E5]/20'
-          : 'border-[#E2E8F0] bg-[#F1F5F9]/75'
+      className={`flex h-full w-[86vw] max-w-[320px] min-h-0 shrink-0 snap-center flex-col rounded-xl border p-3 transition-colors duration-200 sm:w-[295px] ${
+        isTarget ? 'border-[#C7D2FE] bg-[#EEF2FF]/60' : 'border-[#E2E8F0] bg-[#F1F5F9]/75'
       }`}
     >
       <div className="mb-3 flex shrink-0 items-center justify-between px-1">
@@ -258,49 +400,19 @@ function KanbanColumn({
           <span className="text-xs font-semibold text-slate-900">{label}</span>
         </div>
         <span className="rounded-full border border-[#E2E8F0] bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
-          {apps.length}
+          {isTarget && activeDrag?.sourceStatus !== status ? visibleCount + 1 : visibleCount}
         </span>
       </div>
 
-      <SortableContext items={apps.map((a) => a.id)} strategy={verticalListSortingStrategy}>
-        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-1">
-          {apps.length === 0 ? (
-            <div className="flex h-28 items-center justify-center rounded-lg border border-dashed border-slate-200 bg-white/50 text-[11px] text-slate-400">
-              No applications in {label}
-            </div>
-          ) : (
-            apps.map((app) => {
-              const candidate = candidates.find((c) => c.id === app.candidateId);
-              const job = jobs.find((j) => j.id === app.jobId);
-              const nextStage = getNextStage(app.status);
-              return (
-                <SortableKanbanCard
-                  key={app.id}
-                  app={app}
-                  candidateName={candidate?.fullName ?? 'Candidate'}
-                  candidateTitle={candidate?.currentTitle ?? undefined}
-                  jobTitle={job?.title}
-                  onInspectMatch={() => onInspectMatch(app)}
-                  onChangeStatus={
-                    canEdit
-                      ? (nextStatus) => {
-                          void onMoveStage(app.id, nextStatus);
-                        }
-                      : undefined
-                  }
-                  onAdvance={
-                    canEdit
-                      ? () => {
-                          if (nextStage) void onMoveStage(app.id, nextStage);
-                        }
-                      : undefined
-                  }
-                />
-              );
-            })
-          )}
-        </div>
-      </SortableContext>
+      <div
+        ref={(node) => {
+          listRef.current = node;
+          registerList(status, node);
+        }}
+        className="relative flex min-h-0 flex-1 flex-col overflow-y-auto pr-1"
+      >
+        {items}
+      </div>
     </div>
   );
 }
@@ -314,242 +426,281 @@ export function KanbanBoard({
   onReorder,
   onMoveStage,
 }: KanbanBoardProps) {
-  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = React.useState<ActiveDrag | null>(null);
+  const [dropTarget, setDropTarget] = React.useState<DropTarget | null>(null);
+  const dropTargetRef = React.useRef<DropTarget | null>(null);
+  const [landedId, setLandedId] = React.useState<string | null>(null);
+
+  // Moves applied locally the instant a card is dropped, layered over the
+  // server data until the reorder request settles. This guarantees the card
+  // never flashes back to its old column while the request (and the query
+  // cache's own optimistic update) catches up. On failure the layer is
+  // dropped and the cache rollback shows the original position again.
+  const [optimistic, setOptimistic] = React.useState<Record<string, ReorderUpdate>>({});
+
+  const listNodes = React.useRef(new Map<ApplicationStatus, HTMLDivElement>());
+  const placeholderRef = React.useRef<HTMLDivElement | null>(null);
+  const pendingCommit = React.useRef<(() => void) | null>(null);
+  const commitFallbackTimer = React.useRef<number | null>(null);
 
   const sensors = useSensors(
     // Mouse/trackpad: a small drag threshold so plain clicks (badges, selects,
     // the Advance button) never get mistaken for the start of a drag.
-    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
-    // Touch: require a brief press-and-hold before a drag starts, Trello-style,
-    // so a normal vertical swipe still scrolls the column instead of lifting
-    // the card out from under the user's finger.
-    useSensor(TouchSensor, { activationConstraint: { delay: 200, tolerance: 8 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    // Touch: a brief press-and-hold before a drag starts, so a normal swipe
+    // still scrolls the column instead of lifting the card.
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
+    useSensor(KeyboardSensor),
   );
   // Read-only viewers (no applications.update permission) get an empty
-  // sensor set so dnd-kit never initiates a drag, instead of letting a
-  // drag start and then failing silently on the server-enforced 403.
+  // sensor set so dnd-kit never initiates a drag.
   const emptySensors = useSensors();
+
+  const effectiveApps = React.useMemo(
+    () =>
+      applications.map((app) => {
+        const override = optimistic[app.id];
+        return override ? { ...app, status: override.status, stageOrder: override.stageOrder } : app;
+      }),
+    [applications, optimistic],
+  );
 
   const columns = React.useMemo(
     () =>
       APPLICATION_PIPELINE_STAGES.map((stage) => ({
         status: stage.status,
         label: stage.label,
-        apps: sortByStage(applications, stage.status),
+        apps: sortByStage(effectiveApps, stage.status),
       })),
-    [applications],
+    [effectiveApps],
   );
-
-  const activeApp = activeId ? applications.find((a) => a.id === activeId) ?? null : null;
 
   const stageStatuses = React.useMemo(
     () => new Set<string>(APPLICATION_PIPELINE_STAGES.map((s) => s.status)),
     [],
   );
 
-  function findColumnOf(id: string): ApplicationStatus | null {
-    if (stageStatuses.has(id)) return id as ApplicationStatus;
-    const app = applications.find((a) => a.id === id);
-    return app ? app.status : null;
+  const activeApp = activeDrag ? effectiveApps.find((a) => a.id === activeDrag.id) ?? null : null;
+
+  const registerList = React.useCallback((status: ApplicationStatus, node: HTMLDivElement | null) => {
+    if (node) listNodes.current.set(status, node);
+    else listNodes.current.delete(status);
+  }, []);
+
+  function updateDropTarget(next: DropTarget | null) {
+    const prev = dropTargetRef.current;
+    if (prev?.status === next?.status && prev?.index === next?.index) return;
+    dropTargetRef.current = next;
+    setDropTarget(next);
   }
 
-  // Resolves a dnd-kit over/active pair to "which column, and at which index
-  // within it" the card would land at right now, so the drop lands wherever
-  // the pointer actually was — never just wherever the nearest card's id
-  // happens to sort first.
-  function resolveDropTarget(
-    activeRect: { top: number; height: number } | null,
-    over: { id: string | number; rect: { top: number; height: number } } | null,
-  ): { status: ApplicationStatus; index: number } | null {
-    if (!over) return null;
-    const overId = String(over.id);
-    const destinationStatus = findColumnOf(overId);
-    if (!destinationStatus) return null;
-
-    const destApps = sortByStage(applications, destinationStatus);
-
-    // Hovering the column itself (empty column, or no card collision found):
-    // the only sensible place is the end of the list.
-    if (stageStatuses.has(overId)) {
-      return { status: destinationStatus, index: destApps.length };
-    }
-
-    const overIndex = destApps.findIndex((a) => a.id === overId);
-    if (overIndex === -1) {
-      return { status: destinationStatus, index: destApps.length };
-    }
-
-    // Insert before the hovered card, unless the dragged card's current
-    // center has already passed below the hovered card's center — then
-    // insert after it instead. This is what makes the drop land wherever the
-    // pointer actually is, rather than always snapping to the top of
-    // whichever card the collision detection names.
-    let index = overIndex;
-    if (activeRect) {
-      const activeCenterY = activeRect.top + activeRect.height / 2;
-      const overCenterY = over.rect.top + over.rect.height / 2;
-      if (activeCenterY > overCenterY) index = overIndex + 1;
-    }
-
-    return { status: destinationStatus, index };
-  }
-
-  // Columns are droppable containers AND hold their own sortable cards (also
-  // droppable), so their rects overlap. Plain `closestCorners` resolves this
-  // unreliably once a column has more than one card. We instead: (1) prefer
-  // whatever droppable the pointer is literally inside, falling back to rect
-  // intersection; (2) if that resolves to a column rather than a card, drill
-  // down to the closest card center within that column so reordering between
-  // specific cards stays precise. A ref remembers the last valid target so a
-  // brief gap between measurements never drops the drag.
-  //
-  // Note: we deliberately do NOT migrate the active card between columns'
-  // local arrays in `onDragOver` (the pattern dnd-kit's own docs show for
-  // multi-container boards). dnd-kit binds its move/end listeners directly to
-  // the DOM node under the pointer at drag start, with no native pointer
-  // capture; each column here renders its own `.map()` over a separate array,
-  // so migrating the active item into another column's array mid-drag makes
-  // React unmount that node from one column's tree and mount a new one in the
-  // other's — severing the only listener that would ever see the rest of the
-  // gesture, and freezing the drag. Resolving the drop target entirely in
-  // `onDragEnd`, as below, avoids touching the active node's column mid-drag.
+  // Only columns are droppable. Prefer the column under the pointer, fall
+  // back to rect intersection, and remember the last hit so a brief gap
+  // between columns never drops the target.
   const lastOverId = React.useRef<string | null>(null);
+  const collisionDetection: CollisionDetection = React.useCallback((args) => {
+    const pointerHits = pointerWithin(args);
+    const hits = pointerHits.length > 0 ? pointerHits : rectIntersection(args);
+    const overId = getFirstCollision(hits, 'id');
+    if (overId != null) {
+      lastOverId.current = String(overId);
+      return [{ id: overId }];
+    }
+    return lastOverId.current ? [{ id: lastOverId.current }] : [];
+  }, []);
 
-  const collisionDetectionStrategy: CollisionDetection = React.useCallback(
-    (args) => {
-      const pointerIntersections = pointerWithin(args);
-      const intersections =
-        pointerIntersections.length > 0 ? pointerIntersections : rectIntersection(args);
-      let overId = getFirstCollision(intersections, 'id');
-
-      if (overId != null && stageStatuses.has(String(overId))) {
-        const columnStatus = overId as ApplicationStatus;
-        const columnCardIds = new Set(
-          sortByStage(applications, columnStatus)
-            .filter((a) => a.id !== args.active.id)
-            .map((a) => a.id),
-        );
-
-        if (columnCardIds.size > 0) {
-          const cardCollisions = closestCenter({
-            ...args,
-            droppableContainers: args.droppableContainers.filter((container) =>
-              columnCardIds.has(String(container.id)),
-            ),
-          });
-          const closestCardId = getFirstCollision(cardCollisions, 'id');
-          if (closestCardId != null) {
-            overId = closestCardId;
-          }
-        }
-      }
-
-      if (overId != null) {
-        lastOverId.current = String(overId);
-        return [{ id: overId }];
-      }
-
-      return lastOverId.current ? [{ id: lastOverId.current }] : [];
-    },
-    [applications, stageStatuses],
-  );
+  // Index among the column's other cards: the number of those cards whose
+  // vertical centre sits above the dragged card's centre. Measured from
+  // layout (offsetTop), so it ignores in-flight FLIP transforms. Inserting the
+  // placeholder only shifts cards *below* it, so the result is stable and
+  // never flickers between two slots.
+  function computeIndex(status: ApplicationStatus, draggedCenterY: number, activeId: string): number {
+    const list = listNodes.current.get(status);
+    if (!list) return 0;
+    const listTop = list.getBoundingClientRect().top - list.scrollTop;
+    const y = draggedCenterY - listTop;
+    let index = 0;
+    list.querySelectorAll<HTMLElement>('[data-card-id]').forEach((el) => {
+      if (el.dataset.cardId === activeId) return;
+      if (el.offsetTop + el.offsetHeight / 2 < y) index += 1;
+    });
+    return index;
+  }
 
   function handleDragStart(event: DragStartEvent) {
+    if (commitFallbackTimer.current) window.clearTimeout(commitFallbackTimer.current);
+    pendingCommit.current = null;
     lastOverId.current = null;
-    setActiveId(String(event.active.id));
+
+    const id = String(event.active.id);
+    const app = effectiveApps.find((a) => a.id === id);
+    if (!app) return;
+    const originIndex = sortByStage(effectiveApps, app.status).findIndex((a) => a.id === id);
+    const height = event.active.rect.current.initial?.height ?? 120;
+
+    setActiveDrag({ id, sourceStatus: app.status, originIndex, height });
+    updateDropTarget({ status: app.status, index: originIndex });
+    setLandedId(null);
+    document.body.style.cursor = 'grabbing';
   }
 
-  async function handleDragEnd(event: DragEndEvent) {
+  function handleDragMove(event: DragMoveEvent) {
+    const { over, active } = event;
+    if (!over || !stageStatuses.has(String(over.id))) return;
+    const rect = active.rect.current.translated;
+    if (!rect) return;
+    const status = String(over.id) as ApplicationStatus;
+    updateDropTarget({
+      status,
+      index: computeIndex(status, rect.top + rect.height / 2, String(active.id)),
+    });
+  }
+
+  function finishDrag(updates: ReorderUpdate[], movedId: string | null) {
+    pendingCommit.current = null;
+    if (commitFallbackTimer.current) {
+      window.clearTimeout(commitFallbackTimer.current);
+      commitFallbackTimer.current = null;
+    }
+
+    if (updates.length > 0) {
+      setOptimistic((prev) => {
+        const next = { ...prev };
+        for (const u of updates) next[u.applicationId] = u;
+        return next;
+      });
+      void onReorder(updates).finally(() => {
+        setOptimistic((prev) => {
+          const next = { ...prev };
+          for (const u of updates) {
+            if (next[u.applicationId] === u) delete next[u.applicationId];
+          }
+          return next;
+        });
+      });
+    }
+
+    setActiveDrag(null);
+    updateDropTarget(null);
+    if (movedId && updates.length > 0) {
+      setLandedId(movedId);
+      window.setTimeout(() => setLandedId((current) => (current === movedId ? null : current)), 700);
+    }
+    document.body.style.cursor = '';
+  }
+
+  /**
+   * Runs the commit once the drop animation has carried the card into the
+   * placeholder. A fallback timer covers cases where dnd-kit skips the
+   * animation (e.g. keyboard drops or reduced motion).
+   */
+  function scheduleCommit(commit: () => void) {
+    pendingCommit.current = commit;
+    commitFallbackTimer.current = window.setTimeout(() => pendingCommit.current?.(), MOTION_MS + 150);
+  }
+
+  function handleDragEnd(event: DragEndEvent) {
     lastOverId.current = null;
-    const { active, over } = event;
-    if (!over) {
-      setActiveId(null);
+    const drag = activeDrag;
+    const target = event.over ? dropTargetRef.current : null;
+
+    if (!drag || !target) {
+      // Dropped outside any column: glide back to where it came from.
+      if (drag) updateDropTarget({ status: drag.sourceStatus, index: drag.originIndex });
+      scheduleCommit(() => finishDrag([], null));
       return;
     }
 
-    const activeCardId = String(active.id);
-    const sourceStatus = findColumnOf(activeCardId);
-    const activeRect = active.rect.current.translated ?? active.rect.current.initial;
-    const target = resolveDropTarget(activeRect, over);
-    if (!sourceStatus || !target) {
-      setActiveId(null);
-      return;
-    }
-
-    const { status: destinationStatus, index: rawIndex } = target;
-
-    const sourceApps = sortByStage(applications, sourceStatus);
-    const movedApp = sourceApps.find((a) => a.id === activeCardId);
+    const sourceApps = sortByStage(effectiveApps, drag.sourceStatus);
+    const movedApp = sourceApps.find((a) => a.id === drag.id);
     if (!movedApp) {
-      setActiveId(null);
+      scheduleCommit(() => finishDrag([], null));
       return;
     }
 
-    const destApps = sortByStage(applications, destinationStatus).filter(
-      (a) => a.id !== activeCardId,
-    );
-
-    // `rawIndex` was computed against the full (still active-card-included)
-    // column, matching what the placeholder preview showed. Splicing into
-    // `destApps`, which has that same card already removed, needs the index
-    // shifted down by one whenever the card's own original slot was ahead of
-    // the drop point — otherwise every same-column drag would land one slot
-    // later than where it was previewed.
-    const activeOriginalIndex = sourceApps.findIndex((a) => a.id === activeCardId);
-    const insertAt =
-      sourceStatus === destinationStatus && activeOriginalIndex !== -1 && activeOriginalIndex < rawIndex
-        ? rawIndex - 1
-        : rawIndex;
-
-    const newDestApps = [...destApps];
-    newDestApps.splice(Math.min(insertAt, newDestApps.length), 0, movedApp);
+    const destApps = sortByStage(effectiveApps, target.status).filter((a) => a.id !== drag.id);
+    destApps.splice(Math.min(target.index, destApps.length), 0, movedApp);
 
     const updates: ReorderUpdate[] = [];
-
-    newDestApps.forEach((app, index) => {
-      if (app.stageOrder !== index || app.status !== destinationStatus) {
-        updates.push({ applicationId: app.id, status: destinationStatus, stageOrder: index });
+    destApps.forEach((app, index) => {
+      if (app.stageOrder !== index || app.status !== target.status) {
+        updates.push({ applicationId: app.id, status: target.status, stageOrder: index });
       }
     });
-
-    if (sourceStatus !== destinationStatus) {
+    if (drag.sourceStatus !== target.status) {
       sourceApps
-        .filter((a) => a.id !== activeCardId)
+        .filter((a) => a.id !== drag.id)
         .forEach((app, index) => {
           if (app.stageOrder !== index) {
-            updates.push({ applicationId: app.id, status: sourceStatus, stageOrder: index });
+            updates.push({ applicationId: app.id, status: drag.sourceStatus, stageOrder: index });
           }
         });
     }
 
-    if (updates.length === 0) {
-      setActiveId(null);
-      return;
-    }
-
-    // Fire the optimistic board update and clear the overlay in the same
-    // synchronous tick (before the `await` below), so React batches them into
-    // one commit: the real card already reflects its new position by the
-    // time the overlay disappears, instead of the overlay's drop animation
-    // (now disabled) or a stray render finding the card still in its old
-    // spot and visually "snapping back".
-    const reorderPromise = onReorder(updates);
-    setActiveId(null);
-    await reorderPromise;
+    scheduleCommit(() => finishDrag(updates, drag.id));
   }
+
+  function handleDragCancel() {
+    lastOverId.current = null;
+    if (activeDrag) updateDropTarget({ status: activeDrag.sourceStatus, index: activeDrag.originIndex });
+    scheduleCommit(() => finishDrag([], null));
+  }
+
+  React.useEffect(
+    () => () => {
+      if (commitFallbackTimer.current) window.clearTimeout(commitFallbackTimer.current);
+      document.body.style.cursor = '';
+    },
+    [],
+  );
+
+  // Animate the lifted card straight into the placeholder slot (not back to
+  // its original position, which is dnd-kit's default), then commit the move
+  // so the real card appears exactly where the overlay settled.
+  const dropAnimation: DropAnimation = React.useMemo(
+    () => ({
+      duration: MOTION_MS,
+      easing: MOTION_EASING,
+      keyframes: ({ transform, dragOverlay }) => {
+        const placeholder = placeholderRef.current?.getBoundingClientRect();
+        const overlay = dragOverlay.node.getBoundingClientRect();
+        const final = placeholder
+          ? {
+              ...transform.initial,
+              x: transform.initial.x + (placeholder.left - overlay.left),
+              y: transform.initial.y + (placeholder.top - overlay.top),
+              scaleX: 1,
+              scaleY: 1,
+            }
+          : transform.final;
+        return [
+          { transform: CSS.Transform.toString(transform.initial) },
+          { transform: CSS.Transform.toString(final) },
+        ];
+      },
+      sideEffects: ({ dragOverlay }) => {
+        const tilt = dragOverlay.node.querySelector<HTMLElement>('[data-drag-tilt]');
+        if (tilt) {
+          tilt.style.transition = `transform ${MOTION_MS}ms ${MOTION_EASING}, box-shadow ${MOTION_MS}ms ${MOTION_EASING}`;
+          tilt.style.transform = 'none';
+          tilt.style.boxShadow = '0 1px 2px rgb(15 23 42 / 0.06)';
+        }
+        return () => pendingCommit.current?.();
+      },
+    }),
+    [],
+  );
 
   return (
     <DndContext
       id="applications-kanban-board"
       sensors={canEdit ? sensors : emptySensors}
-      collisionDetection={collisionDetectionStrategy}
+      collisionDetection={collisionDetection}
+      measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
       onDragStart={handleDragStart}
+      onDragMove={handleDragMove}
       onDragEnd={handleDragEnd}
-      onDragCancel={() => {
-        setActiveId(null);
-        lastOverId.current = null;
-      }}
+      onDragCancel={handleDragCancel}
     >
       <div className="flex h-full snap-x snap-mandatory items-stretch gap-4 overflow-x-auto pb-1">
         {columns.map((col) => (
@@ -561,15 +712,24 @@ export function KanbanBoard({
             candidates={candidates}
             jobs={jobs}
             canEdit={canEdit}
+            activeDrag={activeDrag}
+            dropTarget={dropTarget}
+            landedId={landedId}
+            registerList={registerList}
+            placeholderRef={placeholderRef}
             onInspectMatch={onInspectMatch}
             onMoveStage={onMoveStage}
           />
         ))}
       </div>
 
-      <DragOverlay dropAnimation={null}>
+      <DragOverlay dropAnimation={dropAnimation}>
         {activeApp ? (
-          <div className="w-[270px] rotate-2 scale-105 cursor-grabbing rounded-xl shadow-2xl shadow-slate-900/25">
+          <div
+            data-drag-tilt
+            className="cursor-grabbing rounded-xl shadow-2xl shadow-slate-900/20"
+            style={{ transform: 'rotate(2deg) scale(1.03)' }}
+          >
             <KanbanCard
               app={activeApp}
               candidateName={
