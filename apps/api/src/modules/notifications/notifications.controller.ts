@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   Patch,
   Post,
@@ -21,6 +22,7 @@ import { OrganizationGuard } from '../../common/guards/organization.guard';
 import { AuthGuard } from '../auth/auth.guard';
 import {
   type NotificationPreferencesConfig,
+  type NotificationStreamEvent,
   NotificationsService,
 } from './notifications.service';
 
@@ -87,12 +89,18 @@ export class NotificationsController {
   }
 
   @Sse('stream')
-  @ApiOperation({ summary: 'Real-time Server-Sent Events (SSE) stream for live notifications' })
+  @ApiOperation({
+    summary: 'Real-time Server-Sent Events (SSE) stream for live notifications',
+    description:
+      'Emits `ready`, `notification`, `unread` and `ping` events. Each stream ends after ~50s; ' +
+      'EventSource reconnects automatically and resumes via the Last-Event-ID header.',
+  })
   streamNotifications(
     @CurrentUser() user: AuthenticatedUser,
     @CurrentOrg() org: AuthenticatedOrganizationContext,
-  ): Observable<{ data: unknown }> {
-    return this.notificationsService.subscribeForUser(user.id, org.organizationId);
+    @Headers('last-event-id') lastEventId?: string,
+  ): Observable<NotificationStreamEvent> {
+    return this.notificationsService.streamForUser(user.id, org.organizationId, lastEventId);
   }
 
   @Patch('read-all')

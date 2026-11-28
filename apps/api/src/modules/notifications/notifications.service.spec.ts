@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { firstValueFrom, take } from 'rxjs';
+import { firstValueFrom, take, toArray } from 'rxjs';
 import { NotificationsService } from './notifications.service';
 
 describe('NotificationsService', () => {
@@ -105,9 +105,39 @@ describe('NotificationsService', () => {
     expect((item.metadata as any).applicationId).toBe('app_1');
   });
 
-  it('persists and respects user notification preferences and emits real-time SSE events', async () => {
-    const streamPromise = firstValueFrom(service.subscribeForUser('user_1', 'org_1').pipe(take(1)));
+  it('streams ready, new notifications with resumable ids, scoped to the user and org', async () => {
+    const events = await firstValueFrom(
+      service.streamForUser('user_1', 'org_1').pipe(take(2), toArray()),
+    );
 
+    expect(events[0].type).toBe('ready');
+    expect(events[0].data).toEqual({ unreadCount: 1 });
+    expect(events[0].retry).toBeGreaterThan(0);
+
+    expect(events[1].type).toBe('notification');
+    expect(events[1].id).toBe('2026-02-10T10:00:00.000Z|notif_1');
+    expect((events[1].data as any).title).toContain('[REDACTED_SECRET]');
+    expect((events[1].data as any).metadata.apiKey).toBe('[REDACTED]');
+
+    const where = prismaMock.notification.findMany.mock.calls.at(-1)[0].where;
+    expect(where.userId).toBe('user_1');
+    expect(where.OR).toEqual([{ organizationId: 'org_1' }, { organizationId: null }]);
+  });
+
+  it('resumes the stream after the Last-Event-ID cursor', async () => {
+    await firstValueFrom(
+      service
+        .streamForUser('user_1', 'org_1', '2026-02-10T10:00:00.000Z|notif_1')
+        .pipe(take(1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const where = prismaMock.notification.findMany.mock.calls.at(-1)?.[0]?.where;
+    expect(where.createdAt.gte.toISOString()).toBe('2026-02-10T10:00:00.000Z');
+    expect(where.id).toEqual({ not: 'notif_1' });
+  });
+
+  it('persists and respects user notification preferences', async () => {
     const created = await service.createEventNotification({
       organizationId: 'org_1',
       recipientUserIds: ['user_1'],
@@ -121,9 +151,6 @@ describe('NotificationsService', () => {
 
     expect(created).toHaveLength(1);
     expect((created[0].metadata as any).secretToken).toBe('[REDACTED]');
-
-    const sseEvent = await streamPromise;
-    expect((sseEvent.data as any).title).toBe('Stage Changed: Sophia Lin → OFFER');
 
     // Now disable applicationStageChanged in user preferences
     const updatedPrefs = await service.updatePreferences('user_1', 'org_1', {

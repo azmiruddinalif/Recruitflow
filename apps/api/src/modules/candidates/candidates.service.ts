@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import {
   ConflictException,
   Inject,
@@ -169,23 +170,15 @@ export class CandidatesService {
         },
       });
 
-      if (typeof tx.notification?.create === 'function') {
-        await tx.notification.create({
-          data: {
-            organizationId,
-            userId: actorId,
-            type: 'SYSTEM',
-            title: `New Candidate Added: ${created.fullName}`,
-            message: `${created.fullName} (${created.currentTitle ?? 'Candidate'}) was added to the talent pool via ${created.source}.`,
-            actionUrl: `/candidates`,
-            metadata: {
-              eventType: 'NEW_CANDIDATE',
-              candidateId: created.id,
-              source: created.source,
-            },
-          },
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        eventKey: 'newCandidate',
+        title: `New Candidate Added: ${created.fullName}`,
+        message: `${created.fullName} (${created.currentTitle ?? 'Candidate'}) was added to the talent pool via ${created.source}.`,
+        actionUrl: '/candidates',
+        metadata: { eventType: 'NEW_CANDIDATE', candidateId: created.id, source: created.source },
+      });
 
       return created;
     });
@@ -271,6 +264,15 @@ export class CandidatesService {
       },
     });
 
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Candidate updated: ${updated.fullName}`,
+      message: `The profile of ${updated.fullName} was updated.`,
+      actionUrl: '/candidates',
+      metadata: { eventType: 'CANDIDATE_UPDATED', candidateId },
+    });
+
     return updated;
   }
 
@@ -300,6 +302,15 @@ export class CandidatesService {
         },
       }),
     ]);
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Candidate archived: ${existing.fullName}`,
+      message: `${existing.fullName} was archived from the talent pool.`,
+      actionUrl: '/candidates',
+      metadata: { eventType: 'CANDIDATE_DELETED', candidateId },
+    });
 
     return { deleted: true, id: candidateId };
   }
@@ -496,6 +507,15 @@ export class CandidatesService {
         action: 'candidate.resume_uploaded',
         description: `Uploaded resume "${resume.fileName}" for ${candidate.fullName}`,
       },
+    });
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Resume uploaded: ${candidate.fullName}`,
+      message: `"${resume.fileName}" was uploaded for ${candidate.fullName}.`,
+      actionUrl: '/candidates',
+      metadata: { eventType: 'RESUME_UPLOADED', candidateId: candidate.id, resumeId: resume.id },
     });
 
     return resume;

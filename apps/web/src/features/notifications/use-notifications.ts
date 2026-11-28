@@ -14,16 +14,16 @@ export interface NotificationItem {
   createdAt: string;
 }
 
-const NOTIFICATIONS_KEY = ['notifications', 'list'];
+export const NOTIFICATIONS_KEY = ['notifications', 'list'];
 
 export function useNotifications() {
   return useQuery({
     queryKey: NOTIFICATIONS_KEY,
     queryFn: async () =>
       (await apiClient.get<{ notifications: NotificationItem[]; unreadCount: number }>('/notifications')).data,
-    // Polling is an honest, simple stand-in for push updates in a self-hosted
-    // app without a websocket/SSE layer — not a claim of true real-time push.
-    refetchInterval: 45_000,
+    // Live updates arrive over Server-Sent Events (useNotificationStream).
+    // This slower poll is only a safety net if the stream is unavailable.
+    refetchInterval: 60_000,
   });
 }
 

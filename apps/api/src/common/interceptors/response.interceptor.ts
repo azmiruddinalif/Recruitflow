@@ -4,6 +4,7 @@ import {
   Injectable,
   NestInterceptor,
 } from '@nestjs/common';
+import { SSE_METADATA } from '@nestjs/common/constants';
 import type { ApiSuccessResponse, PaginationMeta } from '@recruitflow/types';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
@@ -13,9 +14,15 @@ export class ResponseTransformInterceptor<T>
   implements NestInterceptor<T, ApiSuccessResponse<T>>
 {
   intercept(
-    _context: ExecutionContext,
+    context: ExecutionContext,
     next: CallHandler,
   ): Observable<ApiSuccessResponse<T>> {
+    // Server-Sent Event handlers emit raw `{ type, id, data }` events that
+    // Nest serialises itself; wrapping them would break the event format.
+    if (Reflect.getMetadata(SSE_METADATA, context.getHandler())) {
+      return next.handle();
+    }
+
     return next.handle().pipe(
       map((payload: unknown) => {
         if (

@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import {
   ConflictException,
   Injectable,
@@ -337,31 +338,22 @@ export class ApplicationsService {
         },
       });
 
-      const notifyUserIds = Array.from(
-        new Set(
-          [actorId, dto.assignedRecruiterId, job.hiringManagerId].filter(
-            (id): id is string => Boolean(id),
-          ),
-        ),
-      );
-      if (notifyUserIds.length > 0 && typeof tx.notification?.createMany === 'function') {
-        await tx.notification.createMany({
-          data: notifyUserIds.map((uid) => ({
-            organizationId,
-            userId: uid,
-            type: 'APPLICATION_CREATED' as const,
-            title: `New Application: ${candidate.fullName}`,
-            message: `${candidate.fullName} applied for "${job.title}" (${job.department}).`,
-            actionUrl: `/applications`,
-            metadata: {
-              eventType: 'NEW_APPLICATION',
-              applicationId: application.id,
-              jobId: job.id,
-              candidateId: candidate.id,
-            },
-          })),
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        type: 'APPLICATION_CREATED',
+        eventKey: 'newApplication',
+        title: `New Application: ${candidate.fullName}`,
+        message: `${candidate.fullName} applied for "${job.title}" (${job.department}).`,
+        actionUrl: '/applications',
+        recipientUserIds: [dto.assignedRecruiterId, job.hiringManagerId],
+        metadata: {
+          eventType: 'NEW_APPLICATION',
+          applicationId: application.id,
+          jobId: job.id,
+          candidateId: candidate.id,
+        },
+      });
 
       return application;
     });
@@ -455,31 +447,22 @@ export class ApplicationsService {
           },
         });
 
-        const stageRecipients = Array.from(
-          new Set(
-            [actorId, existing.assignedRecruiterId, existing.job.hiringManagerId].filter(
-              (id): id is string => Boolean(id),
-            ),
-          ),
-        );
-        if (stageRecipients.length > 0 && typeof tx.notification?.createMany === 'function') {
-          await tx.notification.createMany({
-            data: stageRecipients.map((uid) => ({
-              organizationId,
-              userId: uid,
-              type: 'APPLICATION_STAGE_CHANGED' as const,
-              title: `Stage Updated: ${existing.candidate.fullName} → ${toStatus}`,
-              message: `Application for "${existing.job.title}" moved from ${fromStatus} to ${toStatus}.`,
-              actionUrl: `/applications`,
-              metadata: {
-                eventType: 'APPLICATION_STAGE_CHANGED',
-                applicationId,
-                fromStatus,
-                toStatus,
-              },
-            })),
-          });
-        }
+        await notifyActivity(tx, {
+          organizationId,
+          actorId,
+          type: 'APPLICATION_STAGE_CHANGED',
+          eventKey: 'applicationStageChanged',
+          title: `Stage Updated: ${existing.candidate.fullName} → ${toStatus}`,
+          message: `Application for "${existing.job.title}" moved from ${fromStatus} to ${toStatus}.`,
+          actionUrl: '/applications',
+          recipientUserIds: [existing.assignedRecruiterId, existing.job.hiringManagerId],
+          metadata: {
+            eventType: 'APPLICATION_STAGE_CHANGED',
+            applicationId,
+            fromStatus,
+            toStatus,
+          },
+        });
       }
 
       return updated;
@@ -494,13 +477,17 @@ export class ApplicationsService {
   ) {
     const existing = await this.prisma.jobApplication.findFirst({
       where: { id: applicationId, organizationId, deletedAt: null },
+      include: {
+        candidate: { select: { fullName: true } },
+        job: { select: { title: true, hiringManagerId: true } },
+      },
     });
 
     if (!existing) {
       throw new NotFoundException('Job application not found in this organization');
     }
 
-    return this.prisma.applicationNote.create({
+    const note = await this.prisma.applicationNote.create({
       data: {
         applicationId,
         authorId,
@@ -512,6 +499,20 @@ export class ApplicationsService {
         author: { select: { id: true, name: true, email: true, image: true } },
       },
     });
+
+    // Private notes stay private: only the author is told.
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId: authorId,
+      title: `Note added: ${existing.candidate.fullName}`,
+      message: `A note was added to the application for "${existing.job.title}".`,
+      actionUrl: '/applications',
+      includeAdmins: !note.isPrivate,
+      recipientUserIds: note.isPrivate ? [] : [existing.assignedRecruiterId, existing.job.hiringManagerId],
+      metadata: { eventType: 'APPLICATION_NOTE_ADDED', applicationId },
+    });
+
+    return note;
   }
 
   async assignRecruiter(
@@ -522,6 +523,10 @@ export class ApplicationsService {
   ) {
     const existing = await this.prisma.jobApplication.findFirst({
       where: { id: applicationId, organizationId, deletedAt: null },
+      include: {
+        candidate: { select: { fullName: true } },
+        job: { select: { title: true, hiringManagerId: true } },
+      },
     });
 
     if (!existing) {
@@ -549,6 +554,19 @@ export class ApplicationsService {
       },
     });
 
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      type: 'APPLICATION_STAGE_CHANGED',
+      title: `Recruiter assigned: ${existing.candidate.fullName}`,
+      message: updated.assignedRecruiter
+        ? `${updated.assignedRecruiter.name} is now the recruiter for "${existing.job.title}".`
+        : `The recruiter was unassigned from the application for "${existing.job.title}".`,
+      actionUrl: '/applications',
+      recipientUserIds: [dto.assignedRecruiterId, existing.assignedRecruiterId, existing.job.hiringManagerId],
+      metadata: { eventType: 'APPLICATION_RECRUITER_ASSIGNED', applicationId },
+    });
+
     return updated;
   }
 
@@ -559,6 +577,10 @@ export class ApplicationsService {
   ) {
     const existing = await this.prisma.jobApplication.findFirst({
       where: { id: applicationId, organizationId, deletedAt: null },
+      include: {
+        candidate: { select: { fullName: true } },
+        job: { select: { title: true, hiringManagerId: true } },
+      },
     });
 
     if (!existing) {
@@ -581,6 +603,16 @@ export class ApplicationsService {
         },
       }),
     ]);
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Application archived: ${existing.candidate.fullName}`,
+      message: `The application for "${existing.job.title}" was archived.`,
+      actionUrl: '/applications',
+      recipientUserIds: [existing.assignedRecruiterId, existing.job.hiringManagerId],
+      metadata: { eventType: 'APPLICATION_DELETED', applicationId },
+    });
 
     return { deleted: true, id: applicationId };
   }

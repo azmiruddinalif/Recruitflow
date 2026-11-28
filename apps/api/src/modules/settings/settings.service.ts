@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import {
   BadRequestException,
   ConflictException,
@@ -400,6 +401,16 @@ export class SettingsService {
       }),
     ]);
 
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      eventKey: 'adminEvents',
+      title: 'Departments updated',
+      message: `The organization now has ${cleaned.length} departments.`,
+      actionUrl: '/settings',
+      metadata: { eventType: 'ADMIN_EVENT', section: 'departments' },
+    });
+
     return cleaned;
   }
 
@@ -455,6 +466,16 @@ export class SettingsService {
         },
       }),
     ]);
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      eventKey: 'adminEvents',
+      title: 'Recruitment pipeline updated',
+      message: `The recruitment pipeline now has ${sorted.length} stages.`,
+      actionUrl: '/settings',
+      metadata: { eventType: 'ADMIN_EVENT', section: 'pipelineStages' },
+    });
 
     return sorted;
   }
@@ -524,6 +545,16 @@ export class SettingsService {
         },
       }),
     ]);
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      eventKey: 'adminEvents',
+      title: `Role permissions updated: ${payload.roleCode}`,
+      message: `${payload.roleCode} now has ${filtered.length} permissions.`,
+      actionUrl: '/settings',
+      metadata: { eventType: 'ADMIN_EVENT', section: 'rolePermissions', roleCode: payload.roleCode },
+    });
 
     return this.getRolesAndPermissions(organizationId);
   }
@@ -681,22 +712,15 @@ export class SettingsService {
         },
       });
 
-      if (typeof tx.notification?.create === 'function') {
-        await tx.notification.create({
-          data: {
-            organizationId,
-            userId: actorId,
-            type: 'SYSTEM',
-            title: 'Integration Configuration Updated',
-            message: `Administrator updated integration settings: ${updatedSections.join(', ') || 'Configuration'}.`,
-            actionUrl: '/settings',
-            metadata: {
-              eventType: 'ADMIN_EVENT',
-              updatedSections,
-            },
-          },
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        eventKey: 'adminEvents',
+        title: 'Integration Configuration Updated',
+        message: `Administrator updated integration settings: ${updatedSections.join(', ') || 'Configuration'}.`,
+        actionUrl: '/settings',
+        metadata: { eventType: 'ADMIN_EVENT', updatedSections },
+      });
     });
 
     return this.getIntegrations(organizationId);
@@ -766,21 +790,15 @@ export class SettingsService {
         },
       });
 
-      if (typeof tx.notification?.create === 'function') {
-        await tx.notification.create({
-          data: {
-            organizationId,
-            userId: actorId,
-            type: 'SYSTEM',
-            title: 'Security Policy Updated',
-            message: `Organization security settings were updated (2FA Enforcement: ${updatedPolicy.enforceTwoFactor ? 'Enabled' : 'Optional'}).`,
-            actionUrl: '/settings',
-            metadata: {
-              eventType: 'ADMIN_EVENT',
-            },
-          },
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        eventKey: 'adminEvents',
+        title: 'Security Policy Updated',
+        message: `Organization security settings were updated (2FA Enforcement: ${updatedPolicy.enforceTwoFactor ? 'Enabled' : 'Optional'}).`,
+        actionUrl: '/settings',
+        metadata: { eventType: 'ADMIN_EVENT' },
+      });
     });
 
     return updatedPolicy;

@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import {
   ForbiddenException,
   Injectable,
@@ -256,19 +257,17 @@ export class InterviewsService {
         },
       });
 
-      // Notify participants
-      if (uniqueParticipantIds.length > 0) {
-        await tx.notification.createMany({
-          data: uniqueParticipantIds.map((uid) => ({
-            organizationId,
-            userId: uid,
-            type: 'INTERVIEW_SCHEDULED' as const,
-            title: `Interview Scheduled: ${application.candidate.fullName}`,
-            message: `You have been assigned to "${interview.title}" for ${application.job.title} at ${scheduledAt.toISOString()}.`,
-            actionUrl: `/interviews/${interview.id}`,
-          })),
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        type: 'INTERVIEW_SCHEDULED',
+        eventKey: 'interviewScheduled',
+        title: `Interview Scheduled: ${application.candidate.fullName}`,
+        message: `"${interview.title}" for ${application.job.title} is scheduled at ${scheduledAt.toISOString()}.`,
+        actionUrl: '/interviews',
+        recipientUserIds: uniqueParticipantIds,
+        metadata: { eventType: 'INTERVIEW_SCHEDULED', interviewId: interview.id, applicationId: dto.applicationId },
+      });
 
       await tx.activityLog.create({
         data: {
@@ -352,25 +351,21 @@ export class InterviewsService {
         },
       });
 
-      const participantIds = updated.participants.map((p) => p.user.id);
-      const notifyIds = Array.from(new Set([actorId, ...participantIds]));
-      if (notifyIds.length > 0 && typeof tx.notification?.createMany === 'function') {
-        await tx.notification.createMany({
-          data: notifyIds.map((uid) => ({
-            organizationId,
-            userId: uid,
-            type: 'INTERVIEW_SCHEDULED' as const,
-            title: `Interview Updated: ${updated.title}`,
-            message: `Interview "${updated.title}" has been rescheduled to ${updated.scheduledAt.toISOString()}.`,
-            actionUrl: `/interviews`,
-            metadata: {
-              eventType: 'INTERVIEW_UPDATED',
-              interviewId,
-              scheduledAt: updated.scheduledAt.toISOString(),
-            },
-          })),
-        });
-      }
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        type: 'INTERVIEW_SCHEDULED',
+        eventKey: 'interviewUpdated',
+        title: `Interview Updated: ${updated.title}`,
+        message: `Interview "${updated.title}" has been rescheduled to ${updated.scheduledAt.toISOString()}.`,
+        actionUrl: '/interviews',
+        recipientUserIds: updated.participants.map((p) => p.user.id),
+        metadata: {
+          eventType: 'INTERVIEW_UPDATED',
+          interviewId,
+          scheduledAt: updated.scheduledAt.toISOString(),
+        },
+      });
 
       return updated;
     });
@@ -384,6 +379,7 @@ export class InterviewsService {
   ) {
     const existing = await this.prisma.interview.findFirst({
       where: { id: interviewId, organizationId },
+      include: { participants: { select: { userId: true } } },
     });
 
     if (!existing) {
@@ -408,6 +404,20 @@ export class InterviewsService {
         action: 'interview.canceled',
         description: `Canceled interview "${existing.title}"`,
       },
+    });
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      type: 'INTERVIEW_CANCELED',
+      eventKey: 'interviewUpdated',
+      title: `Interview canceled: ${existing.title}`,
+      message: dto.cancelReason
+        ? `"${existing.title}" was canceled. Reason: ${dto.cancelReason}`
+        : `"${existing.title}" was canceled.`,
+      actionUrl: '/interviews',
+      recipientUserIds: [existing.scheduledById, ...existing.participants.map((p) => p.userId)],
+      metadata: { eventType: 'INTERVIEW_CANCELED', interviewId },
     });
 
     return updated;
@@ -507,6 +517,17 @@ export class InterviewsService {
           action: 'interview.feedback_submitted',
           description: `Submitted scorecard (${dto.recommendation}, ${dto.overallRating}/5) for "${interview.title}"`,
         },
+      });
+
+      await notifyActivity(tx, {
+        organizationId,
+        actorId: reviewerId,
+        type: 'FEEDBACK_SUBMITTED',
+        title: `Scorecard submitted: ${interview.title}`,
+        message: `${feedback.reviewer.name} rated "${interview.title}" ${dto.overallRating}/5 (${dto.recommendation}).`,
+        actionUrl: '/interviews',
+        recipientUserIds: [interview.scheduledById, interview.application.assignedRecruiterId],
+        metadata: { eventType: 'FEEDBACK_SUBMITTED', interviewId, applicationId: interview.applicationId },
       });
 
       return feedback;

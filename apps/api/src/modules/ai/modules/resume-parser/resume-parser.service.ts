@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../../../common/notifications/activity-notifier';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { aiParsedResumeSchema } from '@recruitflow/validation';
 import type { ParsedResumeData } from '@recruitflow/types';
@@ -222,6 +223,17 @@ export class ResumeParserService {
           action: 'AI_RESUME_APPROVED',
           description: `Approved AI-parsed resume and saved candidate profile for ${candidate.fullName}`,
         },
+      });
+
+      await notifyActivity(tx, {
+        organizationId: params.organizationId,
+        actorId: params.userId,
+        type: 'RESUME_PARSED',
+        eventKey: 'newCandidate',
+        title: `AI resume approved: ${candidate.fullName}`,
+        message: `The AI-parsed resume for ${candidate.fullName} was approved and saved to the talent pool.`,
+        actionUrl: '/candidates',
+        metadata: { eventType: 'RESUME_PARSED', candidateId: candidate.id },
       });
 
       return candidate;

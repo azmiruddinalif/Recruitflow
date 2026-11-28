@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { NotificationType, Prisma } from '@prisma/client';
-import { Observable, Subject, filter, map } from 'rxjs';
+import { Observable } from 'rxjs';
 import { sanitizeSensitiveMetadata } from '../../common/utils/secret-crypto.util';
 import { PrismaService } from '../../database/prisma.service';
 
@@ -50,19 +50,38 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferencesConfig = {
   },
 };
 
-export interface RealtimeNotificationEvent {
-  userId: string;
-  organizationId?: string | null;
-  notification: {
-    id: string;
-    type: NotificationType;
-    title: string;
-    message: string;
-    actionUrl: string | null;
-    isRead: boolean;
-    createdAt: Date;
-    metadata?: unknown;
-  };
+/** A Server-Sent Event as NestJS writes it: `event:`, `id:`, `retry:` and `data:` fields. */
+export interface NotificationStreamEvent {
+  type: 'ready' | 'notification' | 'unread' | 'ping';
+  data: unknown;
+  id?: string;
+  retry?: number;
+}
+
+/** How often an open stream checks the database for new notifications. */
+const STREAM_POLL_MS = 2_000;
+/** Comment-free keep-alive so proxies don't close an idle stream. */
+const STREAM_HEARTBEAT_MS = 15_000;
+/**
+ * Streams end themselves before the hosting platform's request limit (Vercel
+ * Functions: 60s here). EventSource reconnects automatically and resumes from
+ * the last event id, so a client never notices.
+ */
+const STREAM_MAX_MS = 50_000;
+/** Browser reconnect delay after a stream ends. */
+const STREAM_RETRY_MS = 1_000;
+
+/** Event ids encode the stream position: "<createdAt ISO>|<last notification id or empty>". */
+function encodeCursor(createdAt: Date, id: string): string {
+  return `${createdAt.toISOString()}|${id}`;
+}
+
+function decodeCursor(value?: string): { createdAt: Date; id: string } | null {
+  if (!value || !value.includes('|')) return null;
+  const [iso, id = ''] = value.split('|');
+  const createdAt = iso ? new Date(iso) : null;
+  if (!createdAt || Number.isNaN(createdAt.getTime())) return null;
+  return { createdAt, id };
 }
 
 const SECRET_TOKEN_REGEX = /(sk-[a-zA-Z0-9_-]{10,}|encv1:[a-f0-9:]+|whsec_[a-zA-Z0-9_-]{10,})/gi;
@@ -73,22 +92,110 @@ function sanitizeText(text: string): string {
 
 @Injectable()
 export class NotificationsService {
-  private readonly eventBus$ = new Subject<RealtimeNotificationEvent>();
-
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Real-time Server-Sent Events (SSE) stream scoped to the authenticated user & active organization.
+   * Real-time Server-Sent Events stream for the signed-in user in their active
+   * organization. It reads from the database rather than an in-memory bus, so
+   * it works across serverless instances and picks up notifications written by
+   * any service (including inside their transactions, once committed).
+   *
+   * Emits:
+   * - `ready`: once per connection, with the current unread count.
+   * - `notification`: each new notification, with an event id to resume from.
+   * - `unread`: whenever the unread count changes (e.g. read in another tab).
+   * - `ping`: keep-alive.
    */
-  subscribeForUser(userId: string, organizationId?: string): Observable<{ data: unknown }> {
-    return this.eventBus$.asObservable().pipe(
-      filter(
-        (evt) =>
-          evt.userId === userId &&
-          (!organizationId || !evt.organizationId || evt.organizationId === organizationId),
-      ),
-      map((evt) => ({ data: evt.notification })),
-    );
+  streamForUser(
+    userId: string,
+    organizationId?: string,
+    lastEventId?: string,
+  ): Observable<NotificationStreamEvent> {
+    return new Observable<NotificationStreamEvent>((subscriber) => {
+      const startedAt = Date.now();
+      const orgScope: Prisma.NotificationWhereInput = organizationId
+        ? { OR: [{ organizationId }, { organizationId: null }] }
+        : {};
+      // Resume after the last delivered notification, or start from "now"
+      // (the client loads existing notifications over REST when it connects).
+      let cursor = decodeCursor(lastEventId) ?? { createdAt: new Date(), id: '' };
+      let lastUnread: number | null = null;
+      let lastSentAt = Date.now();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let closed = false;
+
+      // Every event carries the current cursor as its id. NestJS would
+      // otherwise number id-less events 1, 2, 3..., and the browser would send
+      // that meaningless number back as Last-Event-ID when it reconnects.
+      const emit = (event: NotificationStreamEvent) => {
+        lastSentAt = Date.now();
+        subscriber.next({ ...event, id: event.id ?? encodeCursor(cursor.createdAt, cursor.id) });
+      };
+
+      const countUnread = () =>
+        this.prisma.notification.count({ where: { userId, isRead: false, ...orgScope } });
+
+      const tick = async () => {
+        if (closed) return;
+        try {
+          if (lastUnread === null) {
+            lastUnread = await countUnread();
+            emit({ type: 'ready', data: { unreadCount: lastUnread }, retry: STREAM_RETRY_MS });
+          }
+
+          const fresh = await this.prisma.notification.findMany({
+            where: {
+              userId,
+              ...orgScope,
+              createdAt: { gte: cursor.createdAt },
+              ...(cursor.id ? { id: { not: cursor.id } } : {}),
+            },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            take: 25,
+          });
+          for (const n of fresh) {
+            if (closed) return;
+            cursor = { createdAt: n.createdAt, id: n.id };
+            emit({
+              type: 'notification',
+              id: encodeCursor(n.createdAt, n.id),
+              data: {
+                ...n,
+                title: sanitizeText(n.title),
+                message: sanitizeText(n.message),
+                metadata: n.metadata ? sanitizeSensitiveMetadata(n.metadata) : null,
+              },
+            });
+          }
+
+          const unread = await countUnread();
+          if (unread !== lastUnread) {
+            lastUnread = unread;
+            emit({ type: 'unread', data: { unreadCount: unread } });
+          }
+
+          if (Date.now() - lastSentAt >= STREAM_HEARTBEAT_MS) {
+            emit({ type: 'ping', data: {} });
+          }
+        } catch {
+          // Transient database errors: keep the stream open and try again next tick.
+        }
+
+        if (closed) return;
+        if (Date.now() - startedAt >= STREAM_MAX_MS) {
+          subscriber.complete();
+          return;
+        }
+        timer = setTimeout(() => void tick(), STREAM_POLL_MS);
+      };
+
+      void tick();
+
+      return () => {
+        closed = true;
+        if (timer) clearTimeout(timer);
+      };
+    });
   }
 
   async listForUser(
@@ -309,7 +416,7 @@ export class NotificationsService {
 
   /**
    * Creates a sanitized notification from an actual application event,
-   * checks user preferences, persists to PostgreSQL, and pushes to real-time SSE subscribers.
+   * checks user preferences and persists to PostgreSQL; open SSE streams pick it up from there.
    */
   async createEventNotification(params: {
     organizationId: string;
@@ -351,12 +458,6 @@ export class NotificationsService {
           emailSent: prefs.channels.email,
           ...(safeMetadata !== undefined ? { metadata: safeMetadata } : {}),
         },
-      });
-
-      this.eventBus$.next({
-        userId: uid,
-        organizationId: params.organizationId,
-        notification: record,
       });
 
       createdRecords.push(record);

@@ -6,6 +6,7 @@ import { Loader2 } from 'lucide-react';
 import { Sidebar } from '@/components/layout/sidebar';
 import { Header } from '@/components/layout/header';
 import { useRecruitFlow } from '@/stores/recruitflow-store';
+import { useNotificationStream } from '@/features/notifications/use-notification-stream';
 
 export default function DashboardLayout({
   children,
@@ -15,6 +16,8 @@ export default function DashboardLayout({
   const router = useRouter();
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
   const { isAuthenticated, isSessionLoading } = useRecruitFlow();
+  // Live notifications for every page in the dashboard.
+  useNotificationStream();
 
   React.useEffect(() => {
     if (!isSessionLoading && !isAuthenticated) {

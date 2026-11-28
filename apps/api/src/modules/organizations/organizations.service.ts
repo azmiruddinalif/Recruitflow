@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import {
   BadRequestException,
   ConflictException,
@@ -314,6 +315,16 @@ export class OrganizationsService {
         },
       });
 
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        eventKey: 'adminEvents',
+        title: 'Organization profile updated',
+        message: `The profile and settings of ${updatedOrg.name} were updated.`,
+        actionUrl: '/settings',
+        metadata: { eventType: 'ORGANIZATION_UPDATED' },
+      });
+
       return { ...updatedOrg, settings };
     });
   }
@@ -385,6 +396,16 @@ export class OrganizationsService {
         action: 'member.invited',
         description: `Invited ${email} with role ${dto.roleCode}`,
       },
+    });
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId: inviterId,
+      eventKey: 'teamInvitation',
+      title: `Invitation sent: ${email}`,
+      message: `${invitation.inviter.name} invited ${email} to join as ${dto.roleCode}.`,
+      actionUrl: '/team',
+      metadata: { eventType: 'MEMBER_INVITED', invitationId: invitation.id },
     });
 
     return invitation;
@@ -578,6 +599,17 @@ export class OrganizationsService {
       },
     });
 
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      eventKey: 'adminEvents',
+      title: `Role updated: ${updated.user.email}`,
+      message: `${updated.user.email} is now ${roleCode}.`,
+      actionUrl: '/team',
+      recipientUserIds: [updated.userId],
+      metadata: { eventType: 'MEMBER_ROLE_UPDATED', memberId, roleCode },
+    });
+
     return updated;
   }
 
@@ -627,6 +659,16 @@ export class OrganizationsService {
         action: 'member.removed',
         description: `Removed member ${targetMember.user.email} from organization`,
       },
+    });
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      eventKey: 'adminEvents',
+      title: `Member removed: ${targetMember.user.email}`,
+      message: `${targetMember.user.email} was removed from the organization.`,
+      actionUrl: '/team',
+      metadata: { eventType: 'MEMBER_REMOVED', memberId },
     });
 
     return { removed: true, memberId };

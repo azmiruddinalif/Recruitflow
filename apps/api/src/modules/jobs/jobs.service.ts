@@ -1,3 +1,4 @@
+import { notifyActivity } from '../../common/notifications/activity-notifier';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { APPLICATION_PIPELINE_STAGES, slugify } from '@recruitflow/shared';
@@ -202,6 +203,16 @@ export class JobsService {
         },
       });
 
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        title: `New job requisition: ${job.title}`,
+        message: `"${job.title}" (${job.department}) was created.`,
+        actionUrl: '/jobs',
+        recipientUserIds: [job.hiringManagerId],
+        metadata: { eventType: 'JOB_CREATED', jobId: job.id },
+      });
+
       return job;
     });
   }
@@ -334,6 +345,16 @@ export class JobsService {
         },
       });
 
+      await notifyActivity(tx, {
+        organizationId,
+        actorId,
+        title: `Job updated: ${updated.title}`,
+        message: `The requisition "${updated.title}" was updated.`,
+        actionUrl: '/jobs',
+        recipientUserIds: [updated.hiringManagerId],
+        metadata: { eventType: 'JOB_UPDATED', jobId },
+      });
+
       return updated;
     });
   }
@@ -371,6 +392,16 @@ export class JobsService {
         action: `job.status_${targetStatus.toLowerCase()}`,
         description: `Changed job "${existing.title}" status from ${existing.status} to ${targetStatus}`,
       },
+    });
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Job ${targetStatus.toLowerCase()}: ${existing.title}`,
+      message: `"${existing.title}" moved from ${existing.status} to ${targetStatus}.`,
+      actionUrl: '/jobs',
+      recipientUserIds: [updated.hiringManagerId],
+      metadata: { eventType: 'JOB_STATUS_CHANGED', jobId, fromStatus: existing.status, toStatus: targetStatus },
     });
 
     return updated;
@@ -413,6 +444,16 @@ export class JobsService {
         },
       }),
     ]);
+
+    await notifyActivity(this.prisma, {
+      organizationId,
+      actorId,
+      title: `Job deleted: ${existing.title}`,
+      message: `The requisition "${existing.title}" was deleted.`,
+      actionUrl: '/jobs',
+      recipientUserIds: [existing.hiringManagerId],
+      metadata: { eventType: 'JOB_DELETED', jobId },
+    });
 
     return { deleted: true, id: jobId };
   }
